@@ -1,4 +1,8 @@
 
+import base64
+import re
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,18 +11,80 @@ import streamlit as st
 
 # =====================================================
 # Premier League Run-In Simulator (Poisson Monte Carlo)
-# - Reads fixtures from out-2.csv
-# - Computes lambdas from attacking/defensive strength
-# - Simulates fixtures, updates points, produces simulated table
-# - Shows a styled table and a Sankey chart linking current->simulated ranks
+# Uses out-2.csv as fixture input.
+#
+# LOCAL CRESTS (Option A):
+# This version supports crest PNG filenames like the ones you showed:
+#   england_arsenal_64x64.football-logos.cc.png
+#   england_arsenal_64x64.football-logos.cc (1).png
+# Files should live in ./assets/
+#
+# UI:
+#  - Premier-League-style table (crests/icons, color bands, pills)
+#  - Probability-flow Sankey (team -> finishing position with probabilities)
+#  - CSS override to remove Plotly Sankey label text-shadow and force solid black labels
 # =====================================================
 
 st.set_page_config(page_title="Premier League Run-In Simulator", page_icon="⚽", layout="wide")
 
+# --- Global CSS ---
+st.markdown(
+    """
+<style>
+.pl-card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 14px; overflow: hidden; }
+.pl-header { padding: 14px 16px; border-bottom: 1px solid #e5e7eb; display:flex; align-items:center; justify-content:space-between; }
+.pl-title { font-size: 18px; font-weight: 800; color: #111827; }
+.pl-sub { font-size: 13px; color: #6b7280; margin-top: 2px; }
+
+.pl-table { width: 100%; }
+.pl-row { display: grid; grid-template-columns: 6px 42px 1.9fr 90px 110px 110px 160px; align-items: center; column-gap: 10px;
+          padding: 10px 14px; border-bottom: 1px solid #f1f5f9; }
+.pl-row:nth-child(even) { background: #f8fafc; }
+.pl-row:hover { background: #eef2ff; }
+
+.pl-band { height: 100%; border-radius: 6px; }
+.band-ucl { background: #2563eb; }
+.band-eur { background: #16a34a; }
+.band-rel { background: #dc2626; }
+.band-none { background: transparent; }
+
+.pl-pos { font-weight: 800; color: #111827; text-align:center; }
+.pl-club { display:flex; align-items:center; gap:10px; min-width: 0; }
+
+/* crest image */
+.pl-crest-wrap { width: 30px; height: 30px; border-radius: 8px; overflow: hidden; display:flex; align-items:center; justify-content:center;
+                 background: #ffffff; border: 1px solid rgba(0,0,0,0.08); }
+.pl-crest { width: 30px; height: 30px; object-fit: contain; display:block; }
+
+/* fallback badge */
+.pl-badge { width: 30px; height: 30px; border-radius: 8px; display:flex; align-items:center; justify-content:center;
+           font-weight: 900; font-size: 12px; color: #111827; background: #e5e7eb; border: 1px solid rgba(0,0,0,0.08); }
+
+.pl-name { font-weight: 800; color:#111827; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.pl-metric { text-align:center; font-weight: 800; color:#111827; }
+.pl-muted { color:#6b7280; font-weight:700; }
+
+.pl-pill { display:inline-flex; align-items:center; justify-content:center; padding: 6px 10px; border-radius: 999px; font-weight: 900; font-size: 12px; }
+.pill-up { background: rgba(22,163,74,0.15); color: #166534; }
+.pill-down { background: rgba(220,38,38,0.15); color: #991b1b; }
+.pill-flat { background: rgba(100,116,139,0.14); color: #334155; }
+
+.outcomes { display:flex; gap:6px; justify-content:flex-start; flex-wrap:wrap; align-items:center; }
+.outcome { padding: 4px 8px; border-radius: 999px; font-size: 12px; font-weight: 800; border: 1px solid rgba(0,0,0,0.08); background: #ffffff; color:#111827; }
+
+/* Plotly Sankey label clarity */
+.sankey text { text-shadow: none !important; fill: #000 !important; }
+.sankey .node-label-text-path { text-shadow: none !important; fill: #000 !important; }
+</style>
+""",
+    unsafe_allow_html=True
+)
+
 st.title("⚽ Premier League Run-In Simulator")
 st.caption(
     "Poisson-based Monte Carlo simulation of the remaining fixtures from **out-2.csv**. "
-    "The model uses team attacking/defensive strengths to generate expected goals and simulates league outcomes."
+    "Goal rates are computed from attacking/defensive strengths and simulated via Poisson sampling."
 )
 
 # -----------------------------
@@ -32,7 +98,11 @@ seed = st.sidebar.number_input("Random seed", min_value=0, max_value=10_000_000,
 st.sidebar.subheader("⚙️ Lambda settings")
 home_adv = st.sidebar.slider("Home multiplier", 0.8, 1.4, 1.1, 0.05)
 away_adv = st.sidebar.slider("Away multiplier", 0.6, 1.2, 0.9, 0.05)
-min_lambda = st.sidebar.slider("Minimum lambda (to keep Poisson valid)", 0.01, 0.50, 0.05, 0.01)
+min_lambda = st.sidebar.slider("Minimum lambda (keeps Poisson valid)", 0.01, 0.50, 0.05, 0.01)
+
+st.sidebar.subheader("🔗 Sankey settings")
+min_link_prob = st.sidebar.slider("Min probability to show a flow (%)", 0.0, 10.0, 2.0, 0.5)
+topk_links = st.sidebar.slider("Max finishing positions per team (top-K)", 1, 10, 5, 1)
 
 st.sidebar.subheader("📄 Input")
 upload = st.sidebar.file_uploader("Upload out-2.csv", type=["csv"])
@@ -49,7 +119,7 @@ def load_fixtures(uploaded_file=None, local_path="out-2.csv"):
 try:
     fixtures = load_fixtures(upload)
 except Exception as e:
-    st.error("Could not load fixtures. Make sure **out-2.csv** is present or uploaded.")
+    st.error("Could not load fixtures. Make sure **out-2.csv** is present in the repo root or upload it in the sidebar.")
     st.exception(e)
     st.stop()
 
@@ -65,7 +135,6 @@ if missing:
     st.error(f"Input file is missing required columns: {missing}")
     st.stop()
 
-# Ensure types
 for c in [
     "Home Attacking Strength","Home Defensive Strength",
     "Away Attacking Strength","Away Defensive Strength",
@@ -75,7 +144,7 @@ for c in [
     fixtures[c] = pd.to_numeric(fixtures[c], errors="coerce")
 
 # -----------------------------
-# Build current table from file
+# Build current table
 # -----------------------------
 def build_current_table(fixtures_df: pd.DataFrame) -> pd.DataFrame:
     team_rows = []
@@ -92,31 +161,120 @@ def build_current_table(fixtures_df: pd.DataFrame) -> pd.DataFrame:
         })
 
     teams_df = pd.DataFrame(team_rows)
-
-    # In case teams appear multiple times, take modal position & modal points
     pos_mode = teams_df.groupby("Team")["Current Position"].agg(lambda s: int(s.mode().iloc[0]))
     pts_mode = teams_df.groupby("Team")["Pts"].agg(lambda s: float(s.mode().iloc[0]))
 
-    current = pd.DataFrame({
+    return pd.DataFrame({
         "Team": pos_mode.index,
         "Current Position": pos_mode.values,
         "Pts": pts_mode.values
     })
-    return current
 
 current_table = build_current_table(fixtures)
+
+# -----------------------------
+# Crest resolver for your football-logos.cc filenames
+# -----------------------------
+
+def slugify(name: str) -> str:
+    """Convert a team name into a basic slug for matching file names."""
+    s = name.lower().strip()
+    s = s.replace("&", "and")
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    s = re.sub(r"-+", "-", s).strip("-")
+    return s
+
+# Your crest set uses specific naming for a few clubs (per your screenshot)
+TEAM_CREST_ALIASES = {
+    # file shown: england_tottenham_64x64.football-logos.cc.png
+    "Tottenham Hotspur": "tottenham",
+
+    # file shown: england_manchester-united_64x64.football-logos.cc.png
+    "Manchester Utd": "manchester-united",
+    "Manchester United": "manchester-united",
+
+    # in case your data ever has the long forms
+    "Wolverhampton Wanderers": "wolves",
+    "Brighton & Hove Albion": "brighton",
+}
+
+@st.cache_data(show_spinner=False)
+def crest_data_uri(team: str) -> str | None:
+    """Return base64 data URI for the crest image for `team` if found in ./assets.
+
+    Supports these filename patterns:
+      england_<slug>_64x64.football-logos.cc.png
+      england_<slug>_64x64.football-logos.cc (1).png
+
+    The function uses globbing so you don't need to match the optional (1) suffix exactly.
+    """
+    assets = Path(__file__).parent / "assets"
+    if not assets.exists():
+        return None
+
+    slug = TEAM_CREST_ALIASES.get(team, slugify(team))
+
+    patterns = [
+        f"england_{slug}_64x64.football-logos.cc*.png",
+        f"england_{slug}_*.football-logos.cc*.png",  # fallback if size differs
+        f"*{slug}*football-logos.cc*.png",           # last-resort
+    ]
+
+    chosen = None
+    for pat in patterns:
+        matches = sorted(assets.glob(pat))
+        if matches:
+            chosen = matches[0]
+            break
+
+    if chosen is None:
+        return None
+
+    b = chosen.read_bytes()
+    enc = base64.b64encode(b).decode("utf-8")
+    return f"data:image/png;base64,{enc}"
+
+# -----------------------------
+# Fallback badge helpers
+# -----------------------------
+
+def team_abbrev(name: str) -> str:
+    parts = [p for p in name.replace("&", "").replace(".", "").split() if p.lower() not in {"fc", "united"}]
+    if len(parts) == 0:
+        return name[:3].upper()
+    if len(parts) == 1:
+        return parts[0][:3].upper()
+    return (parts[0][0] + parts[1][0] + (parts[2][0] if len(parts) > 2 else "")).upper()[:3]
+
+TEAM_COLORS = {
+    "Arsenal": "#EF0107",
+    "Manchester City": "#6CABDD",
+    "Manchester Utd": "#DA291C",
+    "Liverpool": "#C8102E",
+    "Chelsea": "#034694",
+    "Tottenham Hotspur": "#132257",
+    "Newcastle United": "#241F20",
+    "Aston Villa": "#670E36",
+    "Brighton": "#0057B8",
+    "Brentford": "#E30613",
+    "Crystal Palace": "#1B458F",
+    "Everton": "#003399",
+    "Fulham": "#000000",
+    "Leeds United": "#FFCD00",
+    "Bournemouth": "#DA291C",
+    "Nottingham Forest": "#DD0000",
+    "Sunderland": "#EB172B",
+    "West Ham United": "#7A263A",
+    "Wolves": "#FDB913",
+    "Burnley": "#6C1D45",
+}
 
 # -----------------------------
 # Lambda computation
 # -----------------------------
 def compute_lambdas(row, home_multiplier: float, away_multiplier: float, min_lam: float):
-    # User-specified logic:
-    # Home_lambda = (Home Attacking Strength + Home Defensive Strength) * 1.1
-    # Away_lambda = (Away Attacking Strength + Away Defensive Strength) * 0.9
     home_lam = (row["Home Attacking Strength"] + row["Home Defensive Strength"]) * home_multiplier
     away_lam = (row["Away Attacking Strength"] + row["Away Defensive Strength"]) * away_multiplier
-
-    # Poisson lambda must be non-negative; clamp to small minimum
     home_lam = max(float(home_lam), float(min_lam))
     away_lam = max(float(away_lam), float(min_lam))
     return home_lam, away_lam
@@ -134,7 +292,6 @@ def run_simulation(fixtures_df: pd.DataFrame, current_df: pd.DataFrame, n: int, 
     base_pts = current_df.set_index("Team")["Pts"].to_dict()
     base_pos = current_df.set_index("Team")["Current Position"].to_dict()
 
-    # rank_counts[team][rank-1] counts how often team finishes at that rank
     rank_counts = {t: np.zeros(len(teams), dtype=int) for t in teams}
 
     for _ in range(n):
@@ -145,7 +302,6 @@ def run_simulation(fixtures_df: pd.DataFrame, current_df: pd.DataFrame, n: int, 
             away = row["Away Team"]
 
             home_lam, away_lam = compute_lambdas(row, home_multiplier, away_multiplier, min_lam)
-
             home_goals = poisson.rvs(home_lam, random_state=rng)
             away_goals = poisson.rvs(away_lam, random_state=rng)
 
@@ -157,121 +313,218 @@ def run_simulation(fixtures_df: pd.DataFrame, current_df: pd.DataFrame, n: int, 
                 pts[home] += 1
                 pts[away] += 1
 
-        # Sort by points desc; tie-break by better current position (lower is better), then name
         sorted_teams = sorted(teams, key=lambda t: (-pts[t], base_pos[t], t))
-
         for rank, team in enumerate(sorted_teams, start=1):
             rank_counts[team][rank - 1] += 1
 
-    # Simulated position = most frequent (mode) rank
     sim_pos = {t: int(np.argmax(rank_counts[t]) + 1) for t in teams}
-
-    # Also compute expected simulated rank (mean) for a richer output
     exp_rank = {t: float(np.dot(np.arange(1, len(teams) + 1), rank_counts[t] / rank_counts[t].sum())) for t in teams}
 
-    output = current_df[["Team", "Current Position"]].copy()
+    output = current_df[["Team", "Current Position", "Pts"]].copy()
     output["Simulated Position"] = output["Team"].map(sim_pos).astype(int)
     output["Expected Sim Rank"] = output["Team"].map(exp_rank).astype(float)
     output["Δ"] = output["Current Position"] - output["Simulated Position"]
+    return output.sort_values("Current Position").reset_index(drop=True), rank_counts
 
-    output = output.sort_values("Current Position").reset_index(drop=True)
-    return output, rank_counts
-
-# Run
 output_table, rank_counts = run_simulation(
     fixtures, current_table, n_sims, int(seed), float(home_adv), float(away_adv), float(min_lambda)
 )
 
+teams = output_table["Team"].tolist()
+N = len(teams)
+
+# -----------------------------
+# Table render helpers
+# -----------------------------
+
+def band_class(pos: int) -> str:
+    if 1 <= pos <= 4:
+        return "band-ucl"
+    if 5 <= pos <= 7:
+        return "band-eur"
+    if 18 <= pos <= 20:
+        return "band-rel"
+    return "band-none"
+
+
+def movement_pill(delta: int):
+    if delta > 0:
+        return (f"⬆️ +{delta}", "pill-up")
+    if delta < 0:
+        return (f"⬇️ {delta}", "pill-down")
+    return ("—", "pill-flat")
+
+
+def top_outcomes(team: str, k: int = 5):
+    probs = np.array([rank_counts[team][i] / n_sims for i in range(N)])
+    idx = np.argsort(-probs)[:k]
+    return [(i+1, probs[i]) for i in idx if probs[i] > 0]
+
+
+def render_pl_table(df: pd.DataFrame, topk: int = 5) -> str:
+    rows_html = []
+    for _, r in df.iterrows():
+        pos = int(r["Current Position"])
+        team = r["Team"]
+        pts = int(round(r["Pts"]))
+        sim = int(r["Simulated Position"])
+        exp = float(r["Expected Sim Rank"])
+        delta = int(r["Δ"])
+
+        pill_text, pill_cls = movement_pill(delta)
+        bcls = band_class(pos)
+
+        crest_uri = crest_data_uri(team)
+        if crest_uri:
+            icon_html = f"<div class='pl-crest-wrap'><img class='pl-crest' src='{crest_uri}' alt='{team} crest'></div>"
+        else:
+            abbr = team_abbrev(team)
+            bg = TEAM_COLORS.get(team, "#e5e7eb")
+            txt = "#111827" if bg.lower() in {"#ffcd00", "#fdb913"} else "#ffffff" if bg != "#e5e7eb" else "#111827"
+            icon_html = f"<div class='pl-badge' style='background:{bg}; color:{txt};'>{abbr}</div>"
+
+        outs = top_outcomes(team, k=topk)
+        outs_html = "".join([f"<span class='outcome'>#{rk} · {p*100:.0f}%</span>" for rk, p in outs])
+
+        rows_html.append(
+            f"""
+<div class='pl-row'>
+  <div class='pl-band {bcls}'></div>
+  <div class='pl-pos'>{pos}</div>
+  <div class='pl-club'>
+    {icon_html}
+    <div class='pl-name'>{team}</div>
+  </div>
+  <div class='pl-metric'>{pts}</div>
+  <div class='pl-metric'>{sim}</div>
+  <div class='pl-metric pl-muted'>{exp:.1f}</div>
+  <div class='outcomes'><span class='pl-pill {pill_cls}'>{pill_text}</span>{outs_html}</div>
+</div>
+            """
+        )
+
+    header = """
+<div class='pl-row' style='background:#111827; color:white; border-bottom: none; font-weight:900;'>
+  <div></div>
+  <div class='pl-pos' style='color:white;'>#</div>
+  <div style='font-weight:900;'>Club</div>
+  <div class='pl-metric' style='color:white;'>Pts</div>
+  <div class='pl-metric' style='color:white;'>Sim</div>
+  <div class='pl-metric' style='color:white;'>Exp</div>
+  <div style='font-weight:900;'>Movement & Top outcomes</div>
+</div>
+"""
+
+    body = "\n".join(rows_html)
+    return (
+        "<div class='pl-card'>"
+        "<div class='pl-header'>"
+        "<div><div class='pl-title'>Current vs Simulated League Positions</div>"
+        "<div class='pl-sub'>Crests from ./assets (football-logos.cc naming) · Pts from input · Sim = mode · Exp = mean</div>"
+        "</div></div>"
+        f"<div class='pl-table'>{header}{body}</div>"
+        "</div>"
+    )
+
+# -----------------------------
+# Probability Sankey: Team -> finishing position
+# -----------------------------
+
+def make_probability_sankey(df: pd.DataFrame, threshold_pct: float = 2.0, topk: int = 5):
+    left = df.sort_values("Current Position")["Team"].tolist()
+    right = [f"#{i}" for i in range(1, N+1)]
+    labels = left + right
+
+    left_idx = {t: i for i, t in enumerate(left)}
+    right_idx = {r: len(left) + (int(r[1:]) - 1) for r in right}
+
+    source, target, value, link_color, hover = [], [], [], [], []
+
+    for t in left:
+        cur_pos = int(df.loc[df["Team"] == t, "Current Position"].iloc[0])
+        probs = np.array([rank_counts[t][i] / n_sims for i in range(N)])
+
+        idx = np.argsort(-probs)[:topk]
+        for i in idx:
+            pct = probs[i] * 100
+            if pct < threshold_pct:
+                continue
+            rk = i + 1
+            source.append(left_idx[t])
+            target.append(right_idx[f"#{rk}"])
+            value.append(pct)
+
+            if rk < cur_pos:
+                link_color.append("rgba(22,163,74,0.55)")
+            elif rk > cur_pos:
+                link_color.append("rgba(220,38,38,0.55)")
+            else:
+                link_color.append("rgba(100,116,139,0.45)")
+
+            hover.append(f"{t} → #{rk}: {pct:.1f}%")
+
+    x = [0.02] * len(left) + [0.98] * len(right)
+    y_left = np.linspace(0.02, 0.98, len(left))
+    y_right = np.linspace(0.02, 0.98, len(right))
+    y = list(y_left) + list(y_right)
+
+    fig = go.Figure(
+        data=[
+            go.Sankey(
+                arrangement="fixed",
+                node=dict(
+                    pad=10,
+                    thickness=16,
+                    line=dict(color="rgba(0,0,0,0.15)", width=0.5),
+                    label=labels,
+                    x=x,
+                    y=y,
+                    color=["#e5e7eb"] * len(left) + ["#f3f4f6"] * len(right),
+                ),
+                link=dict(
+                    source=source,
+                    target=target,
+                    value=value,
+                    color=link_color,
+                    customdata=hover,
+                    hovertemplate="%{customdata}<extra></extra>",
+                ),
+            )
+        ]
+    )
+
+    fig.update_layout(
+        title=f"Sankey: Team → Finishing Position (top-{topk}, ≥ {threshold_pct:.1f}% shown)",
+        font=dict(size=12, color="black"),
+        paper_bgcolor="white",
+        plot_bgcolor="white",
+        height=820,
+        margin=dict(l=10, r=10, t=60, b=10),
+    )
+    return fig
+
 # -----------------------------
 # Layout
 # -----------------------------
-col_left, col_right = st.columns([1.15, 0.85], gap="large")
-
-# -----------------------------
-# Pretty table styling
-# -----------------------------
-
-def delta_badge(delta: int) -> str:
-    if delta > 0:
-        return f"⬆️ +{delta}"  # moved up
-    if delta < 0:
-        return f"⬇️ {delta}"  # moved down
-    return "—"
-
-styled = output_table.copy()
-styled["Movement"] = styled["Δ"].apply(delta_badge)
-
-# Format expected rank to 1 decimal
-styled["Expected Sim Rank"] = styled["Expected Sim Rank"].map(lambda x: f"{x:.1f}")
-
-# Reorder / rename for display
-styled = styled[["Current Position", "Team", "Simulated Position", "Expected Sim Rank", "Movement"]]
-styled.columns = ["Current", "Club", "Simulated", "Exp. Sim Rank", "Movement"]
-
-# Pandas Styler for a clean, "table" look
-
-def style_table(df: pd.DataFrame):
-    def movement_color(val):
-        if isinstance(val, str) and val.startswith("⬆️"):
-            return "color: #0b6e4f; font-weight: 700;"  # green
-        if isinstance(val, str) and val.startswith("⬇️"):
-            return "color: #b00020; font-weight: 700;"  # red
-        return "color: #666;"
-
-    def highlight_positions(s):
-        # subtle background for top 4 + relegation zone
-        out = []
-        for i, v in enumerate(s):
-            # s is a series; we only use index to map row
-            out.append("")
-        return out
-
-    sty = (
-        df.style
-        .set_properties(**{"font-size": "14px"})
-        .set_table_styles([
-            {"selector": "th", "props": [("background-color", "#111827"), ("color", "white"), ("font-weight", "700")]},
-            {"selector": "td", "props": [("padding", "8px 10px")]},
-            {"selector": "tr:nth-child(even) td", "props": [("background-color", "#f8fafc")]},
-            {"selector": "tr:hover td", "props": [("background-color", "#eef2ff")]},
-        ])
-        .applymap(movement_color, subset=["Movement"])
-    )
-
-    # Color bands for positions
-    def row_band(row):
-        cur = int(row["Current"])
-        # Top 4 (UCL-ish)
-        if 1 <= cur <= 4:
-            return ["border-left: 4px solid #2563eb;" for _ in row]
-        # 5-7 (Europe-ish)
-        if 5 <= cur <= 7:
-            return ["border-left: 4px solid #16a34a;" for _ in row]
-        # 18-20 (relegation-ish)
-        if 18 <= cur <= 20:
-            return ["border-left: 4px solid #dc2626;" for _ in row]
-        return ["border-left: 4px solid transparent;" for _ in row]
-
-    sty = sty.apply(row_band, axis=1)
-
-    # Align numbers
-    sty = sty.set_properties(subset=["Current", "Simulated"], **{"text-align": "center", "font-weight": "600"})
-    sty = sty.set_properties(subset=["Exp. Sim Rank"], **{"text-align": "center"})
-    return sty
+col_left, col_right = st.columns([1.28, 0.72], gap="large")
 
 with col_left:
-    st.subheader("📊 Current vs Simulated League Positions")
-    st.write(
-        "The table shows each club's **current position** (from the input file) and the **most likely simulated position** "
-        "(mode across simulations), plus an **expected simulated rank** (mean)."
-    )
+    assets_dir = Path(__file__).parent / "assets"
+    if not assets_dir.exists():
+        st.info("Create an **assets/** folder in your repo and drop crest PNGs there.")
 
-    st.dataframe(
-        style_table(styled),
-        use_container_width=True,
-        hide_index=True,
-        height=740
-    )
+    missing_crests = [t for t in teams if crest_data_uri(t) is None]
+    if missing_crests:
+        with st.expander("🖼️ Crest files not found (click to expand)"):
+            st.write("Your app expects crest files like these (examples):")
+            st.code("assets/england_arsenal_64x64.football-logos.cc.png\nassets/england_arsenal_64x64.football-logos.cc (1).png")
+            st.write("Missing for these teams (based on your out-2.csv team names):")
+            example_lines = [
+                f"assets/england_{TEAM_CREST_ALIASES.get(t, slugify(t))}_64x64.football-logos.cc.png" for t in missing_crests
+            ]
+            st.code("\n".join(example_lines))
+
+    st.markdown(render_pl_table(output_table, topk=5), unsafe_allow_html=True)
 
     st.download_button(
         "⬇️ Download output_table (CSV)",
@@ -280,114 +533,32 @@ with col_left:
         mime="text/csv"
     )
 
-# -----------------------------
-# Sankey graph: current -> simulated positions
-# -----------------------------
-
-
-def make_sankey(df: pd.DataFrame):
-    # Nodes = ALL teams (left = current order, right = simulated order)
-    teams = df["Team"].tolist()
-
-    # Sort teams for left and right sides
-    left_sorted = df.sort_values("Current Position")["Team"].tolist()
-    right_sorted = df.sort_values("Simulated Position")["Team"].tolist()
-
-    # Labels = team names (no “Current” or “Sim”)
-    labels = left_sorted + right_sorted
-
-    # Create mapping to indices
-    left_index = {team: i for i, team in enumerate(left_sorted)}
-    right_index = {team: i for i, team in enumerate(right_sorted)}
-
-    source = []
-    target = []
-    value = []
-    link_color = []
-
-    for _, row in df.iterrows():
-        team = row["Team"]
-
-        source.append(left_index[team])
-        target.append(len(left_sorted) + right_index[team])
-        value.append(1)
-
-        # Color movement
-        if row["Simulated Position"] < row["Current Position"]:
-            link_color.append("rgba(22,163,74,0.6)")   # green → moved up
-        elif row["Simulated Position"] > row["Current Position"]:
-            link_color.append("rgba(220,38,38,0.6)")   # red → moved down
-        else:
-            link_color.append("rgba(148,163,184,0.4)") # grey
-
-    # Position nodes (vertical alignment)
-    n = len(teams)
-    x = [0.05] * n + [0.95] * n
-    y_positions = np.linspace(0.02, 0.98, n)
-    y = list(y_positions) + list(y_positions)
-
-    fig = go.Figure(
-        data=[
-            go.Sankey(
-                arrangement="fixed",
-                
-                node=dict(
-                    pad=12,
-                    thickness=18,
-                    line=dict(color="rgba(0,0,0,0.2)", width=0.5),
-
-                    label=labels,
-
-                    x=x,
-                    y=y,
-
-                    # ✅ SOLID COLORS (no transparency)
-                    color=["#c7d2fe"] * n + ["#e9d5ff"] * n,
-                ),
-
-                link=dict(
-                    source=source,
-                    target=target,
-                    value=value,
-                    color=link_color
-                ),
-            )
-        ]
-    )
-
-    # ✅ CRITICAL: remove white "shadow/glow" effect by forcing font color
-    
-    fig.update_layout(
-        title="Sankey: Team Movement (Current → Simulated)",
-        font=dict(size=14, color="black"),
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-        height=750
-    )
-
-
-    return fig
-
-
 with col_right:
-    st.subheader("🔗 Position Flow (Sankey)")
-    st.write("Each ribbon represents a club flowing from its **current rank** to its **simulated rank**.")
-    sankey_fig = make_sankey(output_table)
-    st.plotly_chart(sankey_fig, use_container_width=True)
+    st.subheader("🔗 Probability Flow Sankey")
+    st.write(
+        "Each club connects to its **most likely finishing positions**, with ribbon thickness equal to probability (from Monte Carlo simulation)."
+    )
+
+    st.plotly_chart(
+        make_probability_sankey(output_table, threshold_pct=float(min_link_prob), topk=int(topk_links)),
+        use_container_width=True
+    )
 
     st.markdown("---")
-    st.subheader("🧾 Simulation Summary")
-    moved_up = int((output_table["Δ"] > 0).sum())
-    moved_down = int((output_table["Δ"] < 0).sum())
-    unchanged = int((output_table["Δ"] == 0).sum())
+    st.subheader("📌 Quick Probabilities")
+    rows = []
+    for _, r in output_table.iterrows():
+        t = r["Team"]
+        cur = int(r["Current Position"])
+        probs = np.array([rank_counts[t][i] / n_sims for i in range(N)])
+        p_up = probs[:cur-1].sum() * 100
+        p_same = probs[cur-1] * 100
+        p_down = probs[cur:].sum() * 100
+        rows.append([t, cur, p_up, p_same, p_down])
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Moved up", moved_up)
-    c2.metric("Moved down", moved_down)
-    c3.metric("Unchanged", unchanged)
-
-    st.caption(
-        "Tie-breaks: Points (desc), then better current position, then alphabetical. "
-        "Lambdas are clamped to the chosen minimum to keep Poisson rates valid when strengths produce negative values."
+    summary = pd.DataFrame(rows, columns=["Team","Current","P(Move Up)%","P(Same)%","P(Move Down)%"]).sort_values("Current")
+    st.dataframe(
+        summary.style.format({"P(Move Up)%":"{:.1f}","P(Same)%":"{:.1f}","P(Move Down)%":"{:.1f}"}),
+        use_container_width=True,
+        height=420
     )
-
